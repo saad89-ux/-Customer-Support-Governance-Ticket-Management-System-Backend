@@ -387,44 +387,7 @@ export const getAllTickets = async (req, res) => {
   }
 };
 
-export const reassignTicket = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const { agentId } = req.body;
 
-    const ticket = await Ticket.findOne({ _id: id, isDeleted: false });
-    if (!ticket) {
-      return res.status(404).json({ 
-        message: "Ticket not found" 
-      });
-    }
-
-    const agent = await User.findOne({ _id: agentId, role: "agent" });
-    if (!agent) {
-      return res.status(404).json({ 
-        message: "Agent not found" 
-      });
-    }
-
-    ticket.assignedTo = agentId;
-    ticket.statusHistory.push({
-      status: ticket.status,
-      changedBy: req.user._id,
-      reason: "Reassigned by Super Admin"
-    });
-
-    await ticket.save();
-
-    res.json({
-      message: "Ticket reassigned successfully",
-      ticket
-    });
-  } catch (error) {
-    res.status(500).json({ 
-      message: error.message 
-    });
-  }
-};
 
 // Soft delete ticket
 export const softDeleteTicket = async (req, res) => {
@@ -458,5 +421,102 @@ export const softDeleteTicket = async (req, res) => {
     res.status(500).json({ 
       message: error.message 
     });
+  }
+};
+
+
+
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PATCH: Replace the existing `reassignTicket` export in ticket.controller.js
+// with this version. It:
+//   1. Wraps everything in a Mongoose transaction (matches the pattern used by
+//      assignTicketToSelf and resolveTicket).
+//   2. Decrements totalTicketsAssigned for the PREVIOUS agent (if any).
+//   3. Increments totalTicketsAssigned for the NEW agent.
+//   4. Sets ticket status to "In Progress" and canUserModify = false so the
+//      behaviour matches a normal self-assignment.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export const reassignTicket = async (req, res) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+
+  try {
+    const { id } = req.params;
+    const { agentId } = req.body;
+
+    // ── Validate new agent exists ────────────────────────────────────────────
+    const agent = await User.findOne({ _id: agentId, role: "agent", isDeleted: false }).session(session);
+    if (!agent) {
+      await session.abortTransaction();
+      return res.status(404).json({ message: "Agent not found" });
+    }
+
+    // ── Load ticket ──────────────────────────────────────────────────────────
+    const ticket = await Ticket.findOne({ _id: id, isDeleted: false }).session(session);
+    if (!ticket) {
+      await session.abortTransaction();
+      return res.status(404).json({ message: "Ticket not found" });
+    }
+
+    const previousAgentId = ticket.assignedTo;
+
+    // ── Decrement previous agent's assigned count (if there was one) ─────────
+    // Uses an aggregation pipeline update with $max to floor at 0,
+    // preventing the counter from going negative if data was previously inconsistent.
+    if (previousAgentId && previousAgentId.toString() !== agentId.toString()) {
+      await User.findByIdAndUpdate(
+        previousAgentId,
+        [{ $set: {
+          "performanceMetrics.totalTicketsAssigned": {
+            $max: [0, { $subtract: ["$performanceMetrics.totalTicketsAssigned", 1] }]
+          }
+        }}],
+        { session }
+      );
+    }
+
+    // ── Increment new agent's assigned count only if truly a new assignment ──
+    const isNewAgent = !previousAgentId || previousAgentId.toString() !== agentId.toString();
+    if (isNewAgent) {
+      await User.findByIdAndUpdate(
+        agentId,
+        { $inc: { "performanceMetrics.totalTicketsAssigned": 1 } },
+        { session }
+      );
+    }
+
+    // ── Update ticket ────────────────────────────────────────────────────────
+    ticket.assignedTo    = agentId;
+    ticket.status        = "In Progress";
+    ticket.canUserModify = false;
+    ticket.statusHistory.push({
+      status:    "In Progress",
+      changedBy: req.user._id,
+      reason:    `Reassigned by Super Admin${isNewAgent && previousAgentId ? ` from agent ${previousAgentId}` : ""}`,
+    });
+
+    await ticket.save({ session });
+
+    await logAudit("TICKET_REASSIGNED", req.user._id, {
+      targetTicket: ticket._id,
+      details: { previousAgentId, newAgentId: agentId },
+    });
+
+    await session.commitTransaction();
+
+    // Populate for response
+    const populated = await Ticket.findById(ticket._id)
+      .populate("createdBy",  "name email")
+      .populate("assignedTo", "name email department");
+
+    res.json({ message: "Ticket reassigned successfully", ticket: populated });
+  } catch (error) {
+    await session.abortTransaction();
+    res.status(500).json({ message: error.message });
+  } finally {
+    session.endSession();
   }
 };

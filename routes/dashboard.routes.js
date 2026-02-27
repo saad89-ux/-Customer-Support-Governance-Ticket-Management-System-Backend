@@ -1,24 +1,33 @@
 import express from "express";
 import verifyToken from "../middleware/verifyToken.js";
-import verifyAgent from "../middleware/verifyAgent.js";
 import verifySuperAdmin from "../middleware/verifySuperAdmin.js";
 import {
   getSuperAdminDashboard,
-  getAgentDashboard,
   getUserDashboard,
+  getAgentDashboard,
+  getAgentMonthlyResolved,
   getAuditLogs
 } from "../controllers/dashboard.controller.js";
 
 const router = express.Router();
 
-router.use(verifyToken);
+// ============================================
+// DASHBOARD ROUTES
+// ============================================
 
-// Role-specific dashboards
-router.get("/superadmin", verifySuperAdmin, getSuperAdminDashboard);
-router.get("/agent", verifyAgent, getAgentDashboard);
-router.get("/user", getUserDashboard);
+// Super Admin dashboard
+router.get("/superadmin", verifyToken, verifySuperAdmin, getSuperAdminDashboard);
+
+// Agent dashboard
+router.get("/agent", verifyToken, getAgentDashboard);
+
+// Agent monthly resolved tickets (for trends)
+router.get("/agent/monthly-resolved", verifyToken, getAgentMonthlyResolved);
+
+// User dashboard
+router.get("/user", verifyToken, getUserDashboard);
 
 // Audit logs (Super Admin only)
-router.get("/audit-logs", verifySuperAdmin, getAuditLogs);
+router.get("/audit-logs", verifyToken, verifySuperAdmin, getAuditLogs);
 
 export default router;

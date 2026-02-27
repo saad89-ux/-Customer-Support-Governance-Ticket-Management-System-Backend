@@ -96,29 +96,7 @@ export const getSuperAdminDashboard = async (req, res) => {
 };
 
 // -----------------------------
-// Agent performance dashboard
-// -----------------------------
-export const getAgentDashboard = async (req, res) => {
-  try {
-    const myAssignedTickets = await Ticket.countDocuments({ assignedTo: req.user._id, isDeleted: false });
-    const myOpenTickets = await Ticket.countDocuments({ assignedTo: req.user._id, status: { $in: ["Open", "In Progress"] }, isDeleted: false });
-    const myResolvedTickets = await Ticket.countDocuments({ assignedTo: req.user._id, status: "Resolved", isDeleted: false });
 
-    const myTickets = await Ticket.find({ assignedTo: req.user._id, isDeleted: false })
-      .populate("createdBy", "name email")
-      .sort({ priority: -1, createdAt: -1 })
-      .limit(10);
-
-    const agent = await User.findById(req.user._id).select("performanceMetrics");
-
-    res.json({
-      myStats: { totalAssigned: myAssignedTickets, currentOpen: myOpenTickets, totalResolved: myResolvedTickets, performanceMetrics: agent.performanceMetrics },
-      recentTickets: myTickets
-    });
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
-};
 
 // -----------------------------
 // User dashboard
@@ -163,6 +141,150 @@ export const getAuditLogs = async (req, res) => {
       .limit(parseInt(limit));
 
     res.json(logs);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// ─── ADD THIS TO dashboard.controller.js ─────────────────────────────────────
+// New endpoint: GET /api/dashboard/agent/monthly-resolved
+// Returns resolved tickets for the current month for the logged-in agent.
+// Used by AgentDashboard to power the trend chart and recalculate avg resolution time.
+
+export const getAgentMonthlyResolved = async (req, res) => {
+  try {
+    const now = new Date();
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
+    const endOfMonth   = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
+
+    const resolvedThisMonth = await Ticket.find({
+      assignedTo: req.user._id,
+      status: 'Resolved',
+      'resolution.resolvedAt': { $gte: startOfMonth, $lte: endOfMonth },
+      isDeleted: false,
+    }).select('resolution.resolvedAt createdAt sla status');
+
+    // Build W1–W4 buckets
+    const buckets = { W1: 0, W2: 0, W3: 0, W4: 0 };
+    let totalResolutionHours = 0;
+
+    resolvedThisMonth.forEach(t => {
+      const resolvedAt = new Date(t.resolution.resolvedAt);
+      const week = `W${Math.min(4, Math.ceil(resolvedAt.getDate() / 7))}`;
+      buckets[week]++;
+
+      // Recalculate avg resolution time from actual timestamps
+      const hours = (resolvedAt - new Date(t.createdAt)) / (1000 * 60 * 60);
+      totalResolutionHours += hours;
+    });
+
+    const monthlyTrend = Object.entries(buckets).map(([week, resolved]) => ({ week, resolved }));
+    const avgResolutionTime = resolvedThisMonth.length > 0
+      ? (totalResolutionHours / resolvedThisMonth.length).toFixed(2)
+      : null;
+
+    res.json({
+      monthlyTrend,
+      avgResolutionTime,          // hours, from actual resolution timestamps this month
+      totalResolvedThisMonth: resolvedThisMonth.length,
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+
+// ════════════════════════════════════════════════════════════════════════
+// FIX: ticket.controller.js — getAgentTickets endpoint
+// Route: GET /api/tickets/agent/tickets
+//
+// The issue: createdBy and assignedTo are not being populated, so the
+// frontend receives raw ObjectId strings instead of { name, email } objects.
+// ════════════════════════════════════════════════════════════════════════
+
+export const getAgentTickets = async (req, res) => {
+  try {
+    const tickets = await Ticket.find({
+      // All tickets assigned to this agent, OR unassigned Open tickets they can claim
+      $or: [
+        { assignedTo: req.user._id },
+        { assignedTo: null, status: "Open" }
+      ],
+      isDeleted: false,
+    })
+      .populate("createdBy",  "name email department")  // ← THIS was missing
+      .populate("assignedTo", "name email department")  // ← THIS was missing
+      .sort({ priority: -1, createdAt: -1 });
+
+    res.json(tickets);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// ════════════════════════════════════════════════════════════════════════
+// FIX: dashboard.controller.js — getAgentDashboard
+// Route: GET /api/dashboard/agent
+//
+// recentTickets already populates createdBy, but make sure sla fields
+// are also included (they are by default since they're part of the Ticket schema).
+// ════════════════════════════════════════════════════════════════════════
+
+export const getAgentDashboard = async (req, res) => {
+  try {
+    const myAssignedTickets = await Ticket.countDocuments({ assignedTo: req.user._id, isDeleted: false });
+    const myOpenTickets     = await Ticket.countDocuments({ assignedTo: req.user._id, status: { $in: ["Open", "In Progress"] }, isDeleted: false });
+    const myResolvedTickets = await Ticket.countDocuments({ assignedTo: req.user._id, status: "Resolved", isDeleted: false });
+
+    const myTickets = await Ticket.find({ assignedTo: req.user._id, isDeleted: false })
+      .populate("createdBy",  "name email department")  // ← ensure department included
+      .populate("assignedTo", "name email department")  // ← ensure department included
+      .sort({ priority: -1, createdAt: -1 })
+      .limit(10);
+
+    const agent = await User.findById(req.user._id).select("performanceMetrics");
+
+    res.json({
+      myStats: {
+        totalAssigned: myAssignedTickets,
+        currentOpen:   myOpenTickets,
+        totalResolved: myResolvedTickets,
+        performanceMetrics: agent.performanceMetrics
+      },
+      recentTickets: myTickets
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+// ════════════════════════════════════════════════════════════════════════
+// FIX: dashboard.routes.js — add the monthly-resolved route
+// ════════════════════════════════════════════════════════════════════════
+
+// In dashboard.routes.js, add:
+// import { getAgentMonthlyResolved } from "../controllers/dashboard.controller.js";
+// router.get("/agent/monthly-resolved", verifyAgent, getAgentMonthlyResolved);
+
+// ════════════════════════════════════════════════════════════════════════
+// FIX: Also verify your GET /api/tickets/:id single ticket endpoint
+// populates createdBy for the modal detail view
+// ════════════════════════════════════════════════════════════════════════
+
+export const getTicketById = async (req, res) => {
+  try {
+    const ticket = await Ticket.findById(req.params.id)
+      .populate("createdBy",       "name email department")
+      .populate("assignedTo",      "name email department")
+      .populate("resolution.resolvedBy", "name email")
+      .populate("investigationNotes.addedBy", "name email")
+      .populate("statusHistory.changedBy",    "name email");
+
+    if (!ticket || ticket.isDeleted) {
+      return res.status(404).json({ message: "Ticket not found" });
+    }
+
+    res.json(ticket);
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
