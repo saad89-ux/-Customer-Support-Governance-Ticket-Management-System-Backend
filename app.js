@@ -19,20 +19,33 @@ const app = express();
 app.use(helmet()); // Security headers
 app.use(generalLimiter); // Rate limiting
 
-app.use(cors({
-  origin: [process.env.FRONTEND_URL || "https://cstms-frontend.vercel.app", "http://localhost:8000", "https://cstms-frontend.vercel.app/"],
-  credentials: true,
-  methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
-}));
+// ============================================
+// CORS CONFIGURATION (FIXED)
+// ============================================
 
-// Handle preflight requests
-app.options("*", cors({
-  origin: [process.env.FRONTEND_URL || "https://cstms-frontend.vercel.app/", "http://localhost:8000", "https://cstms-frontend.vercel.app/"],
+const allowedOrigins = [
+  "https://cstms-frontend.vercel.app",
+  "http://localhost:5173", // Vite default
+  "http://localhost:8000"
+];
+
+const corsOptions = {
+  origin: function (origin, callback) {
+    if (!origin) return callback(null, true); // allow Postman
+    
+    if (allowedOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(new Error("Not allowed by CORS"));
+    }
+  },
   credentials: true,
   methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
-}));
+};
+
+app.use(cors(corsOptions));
+app.options("*", cors(corsOptions));
 
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
